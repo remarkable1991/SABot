@@ -343,10 +343,28 @@ function buildPlainFormatLine(boardType, expansions = []) {
   return [board, ...exps].filter(Boolean).join(' + ');
 }
 
+function getPresetExpansionsAndModules(preset) {
+  if (!preset) return [];
+  const raw = [];
+  const pushUnique = (item) => {
+    const clean = String(item || '').trim();
+    if (!clean) return;
+    if (!raw.some(existing => existing.toLowerCase() === clean.toLowerCase())) {
+      raw.push(clean);
+    }
+  };
+
+  if (Array.isArray(preset.expansions)) preset.expansions.forEach(pushUnique);
+  if (Array.isArray(preset.modules)) preset.modules.forEach(pushUnique);
+  else if (typeof preset.modules === 'string') preset.modules.split(',').forEach(pushUnique);
+  if (preset.mode) pushUnique(preset.mode);
+
+  return raw;
+}
+
 function formatPresetText(guild, preset) {
   if (!preset) return '**Standard Rules**';
-  const rawExps = [...(preset.expansions || [])];
-  if (preset.mode && !rawExps.includes(preset.mode)) rawExps.push(preset.mode);
+  const rawExps = getPresetExpansionsAndModules(preset);
   let text = buildFormatSummaryLine(guild, preset.board_type, rawExps);
   if (preset.url) {
     text += `\n⚙️ ([See in-game settings](${preset.url}))`;
@@ -360,7 +378,7 @@ async function getActivePreset() {
     const { data } = await supabase.from('league_presets').select('*').lte('start_date', now).gt('end_date', now).order('start_date', { ascending: false }).limit(1).maybeSingle();
     if (data) return data;
   } catch (err) {}
-  return { board_type: 'Uprising', expansions: ['Immortality'], mode: 'CHOAM Module' };
+  return { board_type: 'Uprising', expansions: ['Immortality'], modules: ['CHOAM Module'], mode: null };
 }
 
 function capitalize(word) { return word ? word.charAt(0).toUpperCase() + word.slice(1) : ''; }
@@ -496,7 +514,6 @@ async function saveDiscordPlayerMap({ discordUserId, discordUsername, displayNam
     }
   } catch (err) {}
 }
-
 async function resolveHostIgn(discordUserId, webHostId = null, webPlayerNames = []) {
   const validDiscordId = normalizeDiscordId(discordUserId);
   if (validDiscordId) {
@@ -1365,7 +1382,6 @@ async function syncActiveLeaguePlayersRole() {
     return 0;
   }
 }
-
 async function updateLeagueInfoMessage() {
   if (infoUpdateDebounce) clearTimeout(infoUpdateDebounce);
   infoUpdateDebounce = setTimeout(async () => {
@@ -1680,8 +1696,7 @@ async function createQueueLobby(hostId, players, mode = 'live', isAutoPop = fals
     }
     
     const boardDisplay = preset.board_type;
-    const dbExpansions = [...(preset.expansions || [])];
-    if (preset.mode && !dbExpansions.includes(preset.mode)) dbExpansions.push(preset.mode);
+    const dbExpansions = getPresetExpansionsAndModules(preset);
     
     const formatLine = buildFormatSummaryLine(guild, boardDisplay, dbExpansions);
     const plainFormatLine = buildPlainFormatLine(boardDisplay, dbExpansions);
@@ -2136,7 +2151,7 @@ async function buildGameResultPayload(gameId) {
         const tablesMap = new Map();
         matchRows.forEach(row => {
           const groupKey = row.round_type + '_' + row.table_identifier;
-          if (!tablesMap.has(groupKey)) tablesMap.set(groupKey, { roundType: row.round_type, tableIdentifier: row.table_identifier, players: [] });
+        if (!tablesMap.has(groupKey)) tablesMap.set(groupKey, { roundType: row.round_type, tableIdentifier: row.table_identifier, players: [] });
           tablesMap.get(groupKey).players.push(normalizeName(row.player_name));
         });
         const matchedTable = Array.from(tablesMap.values()).find(t => currentPlayers.every(p => t.players.includes(p)));
@@ -2427,7 +2442,6 @@ async function announceYoutubeVod(gameId) {
     setTimeout(() => activeVodLocks.delete(gameId), 30000);
   }
 }
-
 async function announceGame(gameId) {
   if (activeGameLocks.has(gameId)) return;
   activeGameLocks.add(gameId);
@@ -2447,7 +2461,19 @@ async function announceGame(gameId) {
        }
     }
 
-    await supabase.from('games').update({ announced_to_discord: true }).eq('id', gameId);
+    const { data: claimedGame, error: claimGameErr } = await supabase
+      .from('games')
+      .update({ announced_to_discord: true })
+      .eq('id', gameId)
+      .eq('announced_to_discord', false)
+      .select('id')
+      .maybeSingle();
+
+    if (claimGameErr) {
+      console.error('[announceGame] Failed to claim game (skipping post):', gameId, claimGameErr);
+      return;
+    }
+    if (!claimedGame) return;
 
     const targetPrimaryChannelId = payload.game.tournament_num
       ? TOURNAMENT_RESULTS_CHANNEL_ID
@@ -2538,10 +2564,19 @@ async function announceSpEvent(eventId) {
   activeSpLocks.add(eventId);
 
   try {
-    const { data: event, error } = await supabase.from('sp_events').select('*').eq('id', eventId).single();
-    if (error || !event || event.announced_to_discord) return;
+    const { data: event, error } = await supabase
+      .from('sp_events')
+      .update({ announced_to_discord: true })
+      .eq('id', eventId)
+      .eq('announced_to_discord', false)
+      .select('*')
+      .maybeSingle();
 
-    await supabase.from('sp_events').update({ announced_to_discord: true }).eq('id', eventId);
+    if (error) {
+      console.error('[announceSpEvent] Failed to claim sp_event (skipping post):', eventId, error);
+      return;
+    }
+    if (!event) return;
 
     const { data: mapRecord } = await supabase.from('player_discord_map').select('discord_user_id, sp_alerts_opt_out').eq('player_key', event.player_key).limit(1).maybeSingle();
     if (!mapRecord || !mapRecord.discord_user_id) {
@@ -2725,7 +2760,11 @@ async function announceOrUpdateScanResult(gameId) {
   }
 }
 
+let isCatchingUpScansAndVods = false;
+
 async function catchUpMissedScansAndVods() {
+  if (isCatchingUpScansAndVods) return;
+  isCatchingUpScansAndVods = true;
   try {
     // 1. Catch up missed AI scan screenshots from the last 7 days (avoids spamming 200+ old historical games)
     const sevenDaysAgoIso = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
@@ -2760,6 +2799,8 @@ async function catchUpMissedScansAndVods() {
     }
   } catch (err) {
     console.error('Error in catchUpMissedScansAndVods:', err);
+  } finally {
+    isCatchingUpScansAndVods = false;
   }
 }
 function scheduleScanRefresh(gameId) {
@@ -3503,12 +3544,15 @@ async function handleWebQuickChat(chatRow) {
     await executeLobbyPing(lobby, channel);
   }
 }
-
 function startRealtimeListener() {
   if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
-  if (realtimeChannel) { supabase.removeChannel(realtimeChannel); realtimeChannel = null; }
+  if (realtimeChannel) {
+    const oldChannel = realtimeChannel;
+    realtimeChannel = null;
+    supabase.removeChannel(oldChannel);
+  }
 
-  realtimeChannel = supabase.channel('global_discord_listeners')
+  const channel = supabase.channel('global_discord_listeners')
     .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'game_results' }, (payload) => {
       if (payload && payload.new && payload.new.game_id) scheduleAnnouncement(payload.new.game_id);
     })
@@ -3738,25 +3782,36 @@ function startRealtimeListener() {
         }
       }
     })
-    .subscribe(async (status, err) => {
-      if (status === 'SUBSCRIBED') { 
-        realtimeRetryCount = 0; 
-        try {
-          const { data: unannouncedGames } = await supabase.from('games').select('id').eq('announced_to_discord', false).lt('created_at', new Date(Date.now() - 10000).toISOString()).order('created_at', { ascending: true });
-          if (unannouncedGames && unannouncedGames.length > 0) unannouncedGames.forEach(g => scheduleAnnouncement(g.id));
-        } catch (catchUpErr) {}
+;
 
-        await catchUpMissedWebLobbies();
-        return; 
-      }
-      if (status === 'TIMED_OUT' || status === 'CHANNEL_ERROR' || status === 'CLOSED') {
-        supabase.realtime.setAuth(SUPABASE_SECRET_KEY);
-        if (realtimeRetryCount >= REALTIME_MAX_RETRIES) realtimeRetryCount = 0; 
-        realtimeRetryCount += 1; 
-        const delay = Math.min(REALTIME_RETRY_DELAY_MS * realtimeRetryCount, 30000);
-        if (!reconnectTimer) { reconnectTimer = setTimeout(() => { reconnectTimer = null; startRealtimeListener(); }, delay); }
-      }
-    });
+  realtimeChannel = channel;
+  channel.subscribe(async (status, err) => {
+    if (channel !== realtimeChannel) return;
+    if (status === 'SUBSCRIBED') {
+      realtimeRetryCount = 0;
+      try {
+        const last24hIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+        const { data: unannouncedGames } = await supabase
+          .from('games')
+          .select('id')
+          .eq('announced_to_discord', false)
+          .gte('created_at', last24hIso)
+          .lt('created_at', new Date(Date.now() - 10000).toISOString())
+          .order('created_at', { ascending: true });
+        if (unannouncedGames && unannouncedGames.length > 0) unannouncedGames.forEach(g => scheduleAnnouncement(g.id));
+      } catch (catchUpErr) {}
+
+      await catchUpMissedWebLobbies();
+      return;
+    }
+    if (status === 'TIMED_OUT' || status === 'CHANNEL_ERROR' || status === 'CLOSED') {
+      supabase.realtime.setAuth(SUPABASE_SECRET_KEY);
+      if (realtimeRetryCount >= REALTIME_MAX_RETRIES) realtimeRetryCount = 0;
+      realtimeRetryCount += 1;
+      const delay = Math.min(REALTIME_RETRY_DELAY_MS * realtimeRetryCount, 30000);
+      if (!reconnectTimer) { reconnectTimer = setTimeout(() => { reconnectTimer = null; startRealtimeListener(); }, delay); }
+    }
+  });
 }
 
 // -------------------------------------------------------------
@@ -3938,9 +3993,13 @@ let globalDbRetryCount = 0;
 
 function startGlobalDatabaseListener() {
   if (globalDbReconnectTimer) { clearTimeout(globalDbReconnectTimer); globalDbReconnectTimer = null; }
-  if (globalDbChannel) { supabase.removeChannel(globalDbChannel); globalDbChannel = null; }
+  if (globalDbChannel) {
+    const oldChannel = globalDbChannel;
+    globalDbChannel = null;
+    supabase.removeChannel(oldChannel);
+  }
 
-  globalDbChannel = supabase.channel('global_db_sync')
+  const channel = supabase.channel('global_db_sync')
     .on('postgres_changes', { event: '*', schema: 'public' }, async (payload) => {
         const { table, eventType, new: newRecord, old: oldRecord } = payload;
         
@@ -4066,26 +4125,30 @@ function startGlobalDatabaseListener() {
         }
       }
     )
-    .subscribe((status, err) => {
-      if (status === 'SUBSCRIBED') {
-        globalDbRetryCount = 0;
-        catchUpMissedScansAndVods();
-        return;
+;
+
+  globalDbChannel = channel;
+  channel.subscribe((status, err) => {
+    if (channel !== globalDbChannel) return;
+    if (status === 'SUBSCRIBED') {
+      globalDbRetryCount = 0;
+      catchUpMissedScansAndVods();
+      return;
+    }
+    if (status === 'TIMED_OUT' || status === 'CHANNEL_ERROR' || status === 'CLOSED') {
+      console.warn(`[Realtime] global_db_sync ${status}, reconnecting...`, err || '');
+      supabase.realtime.setAuth(SUPABASE_SECRET_KEY);
+      if (globalDbRetryCount >= REALTIME_MAX_RETRIES) globalDbRetryCount = 0;
+      globalDbRetryCount += 1;
+      const delay = Math.min(REALTIME_RETRY_DELAY_MS * globalDbRetryCount, 30000);
+      if (!globalDbReconnectTimer) {
+        globalDbReconnectTimer = setTimeout(() => {
+          globalDbReconnectTimer = null;
+          startGlobalDatabaseListener();
+        }, delay);
       }
-      if (status === 'TIMED_OUT' || status === 'CHANNEL_ERROR' || status === 'CLOSED') {
-        console.warn(`[Realtime] global_db_sync ${status}, reconnecting...`, err || '');
-        supabase.realtime.setAuth(SUPABASE_SECRET_KEY);
-        if (globalDbRetryCount >= REALTIME_MAX_RETRIES) globalDbRetryCount = 0;
-        globalDbRetryCount += 1;
-        const delay = Math.min(REALTIME_RETRY_DELAY_MS * globalDbRetryCount, 30000);
-        if (!globalDbReconnectTimer) {
-          globalDbReconnectTimer = setTimeout(() => {
-            globalDbReconnectTimer = null;
-            startGlobalDatabaseListener();
-          }, delay);
-        }
-      }
-    });
+    }
+  });
 }
 
 async function syncSingleUserRole(discordUsername, roleId, shouldHaveRole) {
@@ -4481,7 +4544,6 @@ async function handleTournamentCheckinReaction(message, user, emojiName) {
   if (reminderChannel) await reminderChannel.send({ content: `⚠️ <@${user.id}>, you tried to check in for **Tournament #${checkin.tournament_num}** but you're not registered yet!\n\n🔗 Register here: https://dunestats.cc/tournament-register/t${checkin.tournament_num}\n📝 Use this exact Discord username when registering: \`${member.user.username}\`` }).catch(() => {});
   await supabase.from('tournament_checkins').update({ notified_user_ids: [...(checkin.notified_user_ids || []), user.id] }).eq('id', checkin.id).catch(() => {});
 }
-
 async function checkAndExpireCheckins() {
   try {
     const { data: dueCheckins } = await supabase.from('tournament_checkins').select('*').lte('expires_at', new Date().toISOString()).is('deleted_at', null);
@@ -4523,10 +4585,19 @@ async function handleWebsiteMatchReport(reportId) {
   activeReportLocks.add(lockKey);
 
   try {
-    const { data: report } = await supabase.from('match_reports').select('*').eq('id', reportId).maybeSingle();
-    if (!report || report.announced_to_discord) return;
+    const { data: report, error: claimErr } = await supabase
+      .from('match_reports')
+      .update({ announced_to_discord: true })
+      .eq('id', reportId)
+      .eq('announced_to_discord', false)
+      .select('*')
+      .maybeSingle();
 
-    await supabase.from('match_reports').update({ announced_to_discord: true }).eq('id', reportId);
+    if (claimErr) {
+      console.error('[handleWebsiteMatchReport] Failed to claim report (skipping post):', reportId, claimErr);
+      return;
+    }
+    if (!report) return;
 
     const reportChannel = await discordClient.channels.fetch(MATCH_REPORT_CHANNEL_ID).catch(() => null);
     if (!reportChannel) return;
@@ -5994,7 +6065,7 @@ discordClient.once('clientReady', async () => {
       console.error('Error registering slash commands:', error);
     }
   }
-startRealtimeListener();
+  startRealtimeListener();
   startGlobalDatabaseListener();
   await runInitialDatabaseSync();
   await syncGuildDirectory();
@@ -6005,11 +6076,14 @@ startRealtimeListener();
   await checkAndEscalateUnreportedLeagueMatches();
   await updateLeagueInfoMessage();
 
+  const last24hIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+
   try {
     const { data: unannouncedReports } = await supabase
       .from('match_reports')
       .select('id')
       .eq('announced_to_discord', false)
+      .gte('created_at', last24hIso)
       .order('created_at', { ascending: true })
       .limit(10);
     if (unannouncedReports && unannouncedReports.length > 0) {
@@ -6018,7 +6092,14 @@ startRealtimeListener();
   } catch (err) {}
 
   try {
-    const { data: unannouncedSp } = await supabase.from('sp_events').select('id').eq('announced_to_discord', false).lt('created_at', new Date(Date.now() - 10000).toISOString()).order('created_at', { ascending: false }).limit(15);
+    const { data: unannouncedSp } = await supabase
+      .from('sp_events')
+      .select('id')
+      .eq('announced_to_discord', false)
+      .gte('created_at', last24hIso)
+      .lt('created_at', new Date(Date.now() - 10000).toISOString())
+      .order('created_at', { ascending: false })
+      .limit(15);
     if (unannouncedSp && unannouncedSp.length > 0) unannouncedSp.forEach((e, index) => setTimeout(() => announceSpEvent(e.id), index * 2500 + 2000));
   } catch (err) {}
 
