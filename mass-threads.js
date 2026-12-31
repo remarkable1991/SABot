@@ -62,6 +62,12 @@ module.exports = {
         .setName('csv')
         .setDescription('Upload the pre-processed bot-ready CSV file')
         .setRequired(true)
+    )
+    .addIntegerOption((option) =>
+      option
+        .setName('tournament')
+        .setDescription('Optional: Override tournament number (auto-detected from filename if omitted)')
+        .setRequired(false)
     ),
 
   async execute(interaction, { supabase, discordClient }) {
@@ -83,11 +89,30 @@ module.exports = {
     }
 
     const fileName = attachment.name.toLowerCase();
-    const tNumMatch = fileName.match(/t(\d+)/i);
+    const explicitTournamentNum = interaction.options.getInteger('tournament');
+    const tNumMatch =
+      fileName.match(/(?:^|[^a-z0-9])(?:t|tournament[_-]?|async[_-]|live[_-])(\d+)(?:[^a-z0-9]|$)/i) ||
+      fileName.match(/^(\d+)(?:[_-]|$)/);
     const roundMatch = fileName.match(/round_?(\d+)|game_?(\d+)/i);
     const isLiveFile = fileName.includes('live');
 
-    const defaultTournamentNum = tNumMatch ? parseInt(tNumMatch[1], 10) : 16;
+    let defaultTournamentNum = explicitTournamentNum ?? (tNumMatch ? parseInt(tNumMatch[1], 10) : null);
+    if (!defaultTournamentNum) {
+      const { data: latestTourney } = await supabase
+        .from('tournaments')
+        .select('tournament_num')
+        .order('tournament_num', { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      defaultTournamentNum = latestTourney?.tournament_num || null;
+    }
+
+    if (!defaultTournamentNum) {
+      return await interaction.editReply({
+        content: '❌ Could not detect a tournament number from the filename. Include `t19` in the filename or pass the `tournament` option.'
+      });
+    }
+
     const defaultRoundNum = roundMatch ? parseInt(roundMatch[1] || roundMatch[2], 10) : 1;
 
     try {
