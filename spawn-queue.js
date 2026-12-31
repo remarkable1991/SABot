@@ -18,17 +18,30 @@ function formatPresetWithEmojis(guild, preset) {
     }
   }
 
-  const rawExps = [...(preset.expansions || [])];
-  if (preset.mode && !rawExps.includes(preset.mode)) rawExps.push(preset.mode);
+  const rawExps = [];
+  const pushUnique = (item) => {
+    const clean = String(item || '').trim();
+    if (!clean) return;
+    if (!rawExps.some(existing => existing.toLowerCase() === clean.toLowerCase())) {
+      rawExps.push(clean);
+    }
+  };
+  if (Array.isArray(preset.expansions)) preset.expansions.forEach(pushUnique);
+  if (Array.isArray(preset.modules)) preset.modules.forEach(pushUnique);
+  else if (typeof preset.modules === 'string') preset.modules.split(',').forEach(pushUnique);
+  if (preset.mode) pushUnique(preset.mode);
 
   for (const exp of rawExps) {
-    if (exp.includes('Rise of IX') || exp === 'Ix') {
+    const lower = exp.toLowerCase();
+    if (lower.includes('rise of ix') || lower === 'ix') {
       parts.push(`${getEmoji(guild, 'Ix', '')} **Rise of IX**`.trim());
-    } else if (exp.includes('Immortality') || exp === 'Immo') {
+    } else if (lower.includes('immortality') && lower.includes('11')) {
+      parts.push(`${getEmoji(guild, 'Immo', '')} **Immortality (To 11)**`.trim());
+    } else if (lower.includes('immortality') || lower === 'immo') {
       parts.push(`${getEmoji(guild, 'Immo', '')} **Immortality**`.trim());
-    } else if (exp.includes('Epic Mode') || exp === 'Epic') {
+    } else if (lower.includes('epic mode') || lower === 'epic') {
       parts.push(`${getEmoji(guild, 'Epic', '')} **Epic Mode**`.trim());
-    } else if (exp.includes('CHOAM')) {
+    } else if (lower.includes('choam')) {
       parts.push(`${getEmoji(guild, 'CHOAM', '')} **CHOAM Module**`.trim());
     } else {
       parts.push(`**${exp}**`);
